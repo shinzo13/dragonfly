@@ -159,8 +159,12 @@ class Core:
     def write_secret(self, plugin: str, key: str, value: str) -> None:
         path = self.secret_path(plugin, key)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path.write_text(value)
-        os.chmod(path, 0o600)
+        os.chmod(path.parent, 0o700)
+        os.chmod(path.parent.parent, 0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(value)
 
     def run_ready(self, manifest: Manifest) -> str | None:
         row = self.store.cursor(manifest.id)

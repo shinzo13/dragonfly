@@ -10,13 +10,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import uvicorn
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .auth import AllOf, CloudflareAccess, FireflySessions, Guard, RequireAuth, owner
 from .cron import matches
 from .engine import Core
 from .firefly import Firefly
@@ -55,7 +58,7 @@ def describe(core: Core, m: Manifest) -> dict[str, Any]:
     }
 
 
-def build(core: Core) -> Starlette:
+def build(core: Core, guard: Guard) -> Starlette:
     async def plugins(_: Request) -> JSONResponse:
         return JSONResponse({"plugins": [describe(core, m) for m in core.manifests], "errors": core.errors})
 
@@ -90,6 +93,8 @@ def build(core: Core) -> Starlette:
             return JSONResponse({"error": "no such plugin"}, 404)
         if request.method == "PUT":
             body = await request.json()
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "settings must be an object"}, 400)
             known = {s.key: s for s in m.settings}
             for key, value in body.items():
                 if key not in known:
@@ -122,7 +127,10 @@ def build(core: Core) -> Starlette:
         return JSONResponse({"expires_at": expires.isoformat()})
 
     async def runs(request: Request) -> JSONResponse:
-        limit = int(request.query_params.get("limit", 20))
+        try:
+            limit = min(max(int(request.query_params.get("limit", 20)), 1), 200)
+        except ValueError:
+            return JSONResponse({"error": "limit must be a number"}, 400)
         rows = core.store.all("select * from runs order by id desc limit ?", limit)
         return JSONResponse(
             [{**dict(r), "report": json.loads(r["report"]) if r["report"] else None} for r in rows]
@@ -144,6 +152,7 @@ def build(core: Core) -> Starlette:
         return JSONResponse({"plugins": len(core.manifests), "errors": core.errors})
 
     return Starlette(
+        middleware=[Middleware(RequireAuth, guard=guard)],
         routes=[
             Route("/sync/plugins", plugins),
             Route("/sync/plugins/{id}/run", run_one, methods=["POST"]),
@@ -181,12 +190,32 @@ def scheduler(core: Core) -> None:
         time.sleep(20)
 
 
+def access_guard() -> list[Guard]:
+    team = os.environ.get("FFSYNC_ACCESS_TEAM", "").strip()
+    aud = os.environ.get("FFSYNC_ACCESS_AUD", "").strip()
+    if team and aud:
+        access = CloudflareAccess(team, aud)
+        log.info("sync API requires Cloudflare Access from %s", access.issuer)
+        return [access]
+    if team or aud or os.environ.get("FFSYNC_REQUIRE_ACCESS") == "1":
+        raise SystemExit("set both FFSYNC_ACCESS_TEAM and FFSYNC_ACCESS_AUD for the Cloudflare Access check")
+    log.warning("Cloudflare Access check is off (FFSYNC_ACCESS_TEAM / FFSYNC_ACCESS_AUD not set)")
+    return []
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    firefly = Firefly(os.environ["FIREFLY_URL"], Path(os.environ["FIREFLY_TOKEN_FILE"]).read_text().strip())
+    os.umask(0o077)
+    access = access_guard()
+    url = os.environ["FIREFLY_URL"]
+    token = Path(os.environ["FIREFLY_TOKEN_FILE"]).read_text().strip()
+    firefly = Firefly(url, token)
+    allowed = {u for u in os.environ.get("FFSYNC_ALLOWED_USERS", "").split(",") if u.strip()} or {owner(url, token)}
+    log.info("sync API is open only to Firefly users: %s", ", ".join(sorted(allowed)))
+    guard = AllOf(*access, FireflySessions(httpx.AsyncClient(base_url=url.rstrip("/"), timeout=10), allowed))
     core = Core(Path(os.environ.get("FFSYNC_PLUGINS", "plugins")), Path(os.environ.get("FFSYNC_DATA", "data")), firefly)
     for error in core.errors:
         log.warning(error)
     if os.environ.get("FFSYNC_SCHEDULER", "1") == "1":
         threading.Thread(target=scheduler, args=(core,), daemon=True).start()
-    uvicorn.run(build(core), host=os.environ.get("FFSYNC_HOST", "127.0.0.1"), port=int(os.environ.get("FFSYNC_PORT", "38091")))
+    uvicorn.run(build(core, guard), host=os.environ.get("FFSYNC_HOST", "127.0.0.1"), port=int(os.environ.get("FFSYNC_PORT", "38091")))

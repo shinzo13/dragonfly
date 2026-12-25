@@ -10,6 +10,11 @@ from starlette.testclient import TestClient
 from ffsync.engine import Core, retry_until
 from ffsync.server import build, due_sources
 
+
+class Open:
+    async def check(self, request):
+        return None
+
 PLUGIN = textwrap.dedent("""
     import httpx
     from ffsync.api import Batch
@@ -121,7 +126,7 @@ def test_the_button_tries_once_during_the_wait_and_success_ends_it(core):
     assert core.waiting("bank", datetime.now(UTC))
     calls = core.modules["bank"].calls
     core.modules["bank"].response = (200, {})
-    client = TestClient(build(core))
+    client = TestClient(build(core, Open()))
 
     assert client.get("/sync/plugins").json()["plugins"][0]["blocked"] is None
     answer = client.post("/sync/plugins/bank/run")
@@ -136,10 +141,10 @@ def test_the_button_tries_once_during_the_wait_and_success_ends_it(core):
 def test_the_button_rejected_again_tries_once_and_reports_it(core):
     run(core, 429, {"Retry-After": "3600"})
     calls = core.modules["bank"].calls
-    answer = TestClient(build(core)).post("/sync/plugins/bank/run")
+    answer = TestClient(build(core, Open())).post("/sync/plugins/bank/run")
     source = answer.json()["sources"][0]
     assert answer.status_code == 200
     assert source["rejected"] and source["retry_at"]
     assert core.modules["bank"].calls == calls + 1
-    described = TestClient(build(core)).get("/sync/plugins").json()["plugins"][0]
+    described = TestClient(build(core, Open())).get("/sync/plugins").json()["plugins"][0]
     assert described["last_result"]["rejected"]
