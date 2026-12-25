@@ -13,10 +13,21 @@
 	import cf_tls
 	import compress
 
+	request_header X-Forwarded-For {client_ip}
+
 	@ffui_off query ffui=off
 	header @ffui_off Set-Cookie "ffui=off; Path=/; Secure; HttpOnly; SameSite=Lax"
 	@ffui_on query ffui=on
 	header @ffui_on Set-Cookie "ffui=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
+
+	# Sync core. It checks the caller's Firefly session itself (allowed users only, XSRF required),
+	# so the proxy only routes. FFSYNC_UPSTREAM must be reachable from Caddy (not 127.0.0.1 inside a container).
+	handle /sync/* {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy {$FFSYNC_UPSTREAM:127.0.0.1:38091}
+	}
 
 	@ffui_assets path /_app/* /favicon.svg /manifest.webmanifest /icon.svg /icon-maskable.svg /icon-192.png /icon-512.png /apple-touch-icon.png /logo.svg
 	handle @ffui_assets {
@@ -39,7 +50,7 @@
 		not expression `{query.ffui} in ["off", "old"] || ({cookie.ffui} == "off" && {query.ffui} != "on")`
 	}
 	handle @ffui_pages {
-		reverse_proxy firefly-ui-frontend:3000 firefly_iii_app:8080 {
+		reverse_proxy firefly-ui-frontend:3000 {$FIREFLY_UPSTREAM:firefly_iii_app:8080} {
 			lb_policy first
 			lb_try_duration 3s
 			fail_duration 10s
@@ -50,6 +61,6 @@
 	}
 
 	handle {
-		reverse_proxy firefly_iii_app:8080
+		reverse_proxy {$FIREFLY_UPSTREAM:firefly_iii_app:8080}
 	}
 }
