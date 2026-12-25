@@ -25,7 +25,9 @@ cd sync
 FIREFLY_URL=http://firefly:8080 FIREFLY_TOKEN_FILE=token FFSYNC_PLUGINS=plugins uv run ffsync
 ```
 
-`token` is a file with a Firefly access token. On your proxy, put the UI on Firefly's domain and route `/sync/*` to the core (`127.0.0.1:38091`) behind auth, since it has none of its own. [Caddy example](ui/caddy/fireflyiii.site.caddy).
+`token` is a file with a Firefly access token. On your proxy, put the UI on Firefly's domain and route `/sync/*` to the core (`127.0.0.1:38091`, or set `FFSYNC_UPSTREAM` for Caddy). [Caddy example](ui/caddy/fireflyiii.site.caddy). Running everything in Docker behind a Cloudflare Tunnel: [deploy/](deploy/README.md).
+
+The core checks every `/sync` request against Firefly itself: the caller's Firefly sign-in (cookies plus `X-XSRF-TOKEN`, or `Authorization: Bearer <token>`) must belong to an allowed user and still be a live web session. By default only the owner of `token` is allowed; set `FFSYNC_ALLOWED_USERS` to a comma-separated list of Firefly user ids or emails to change that. If Firefly can't be reached, requests fail with 503. A logout takes effect within 30 seconds. Behind Cloudflare Access, also set `FFSYNC_ACCESS_TEAM` and `FFSYNC_ACCESS_AUD`: then every request must carry a valid Access token (`FFSYNC_REQUIRE_ACCESS=1` makes that mandatory).
 
 ## Plugins
 

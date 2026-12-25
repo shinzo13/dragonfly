@@ -1,0 +1,148 @@
+name: dragonfly
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+
+services:
+  cloudflared:
+    <<: *hardened
+    image: cloudflare/cloudflared:latest@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    profiles: [tunnel]
+    command: [tunnel, --no-autoupdate, run]
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
+    secrets: [tunnel_token]
+    networks: [edge]
+    depends_on: [router]
+
+  router:
+    <<: *hardened
+    image: caddy:2-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f
+    user: "65534:65534"
+    cap_add: [NET_BIND_SERVICE]
+    environment:
+      FIREFLY_DOMAIN: ":8080"
+      FIREFLY_UPSTREAM: firefly:8080
+      FFSYNC_UPSTREAM: sync:38091
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../ui/caddy/fireflyiii.site.caddy:/etc/caddy/fireflyiii.site.caddy:ro
+    tmpfs: ["/tmp", "/data:uid=65534,gid=65534", "/config:uid=65534,gid=65534"]
+    networks:
+      inside: {}
+      edge:
+        aliases: [dragonfly-router]
+    depends_on: [frontend, firefly]
+
+  frontend:
+    <<: *hardened
+    image: dragonfly/frontend
+    pull_policy: never
+    user: "65534:65534"
+    networks:
+      inside:
+        aliases: [firefly-ui-frontend]
+
+  sync:
+    <<: *hardened
+    build: ../sync
+    image: dragonfly/sync
+    profiles: [sync]
+    environment:
+      FIREFLY_URL: http://firefly:8080
+      FFSYNC_ALLOWED_USERS: ${FFSYNC_ALLOWED_USERS:-}
+      FFSYNC_SCHEDULER: ${FFSYNC_SCHEDULER:-1}
+      FFSYNC_REQUIRE_ACCESS: "1"
+      FFSYNC_ACCESS_TEAM: ${FFSYNC_ACCESS_TEAM:-}
+      FFSYNC_ACCESS_AUD: ${FFSYNC_ACCESS_AUD:-}
+    secrets: [firefly_token]
+    volumes:
+      - sync_data:/data
+      - ./plugins:/plugins:ro
+    networks: [inside, egress]
+    depends_on: [firefly]
+
+  firefly:
+    image: fireflyiii/core:version-6.7.9@sha256:10bbe21fbdc68b8fa955d85827aeed197ab46d62c8c745e949d322b9f4b73ff5
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: https://${DOMAIN:?set DOMAIN in .env}
+      SITE_OWNER: ${SITE_OWNER:?set SITE_OWNER in .env}
+      TZ: ${TZ:-UTC}
+      DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-en_US}
+      TRUSTED_PROXIES: "**"
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_SAMESITE: lax
+      APP_KEY_FILE: /run/secrets/app_key
+      STATIC_CRON_TOKEN_FILE: /run/secrets/cron_token
+      DB_CONNECTION: pgsql
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_DATABASE: firefly
+      DB_USERNAME: firefly
+      DB_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [app_key, cron_token, db_password]
+    volumes:
+      - firefly_upload:/var/www/html/storage/upload
+    networks: [inside]
+    depends_on: [db]
+
+  db:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    environment:
+      POSTGRES_DB: firefly
+      POSTGRES_USER: firefly
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    networks: [inside]
+
+  cron:
+    <<: *hardened
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    user: "65534:65534"
+    command:
+      - sh
+      - -c
+      - |
+        sleep 120
+        while true; do
+          wget -q -O /dev/null "http://firefly:8080/api/v1/cron/$$(cat /run/secrets/cron_token)" || echo "firefly cron failed"
+          sleep 86400
+        done
+    secrets: [cron_token]
+    networks: [inside]
+    depends_on: [firefly]
+
+secrets:
+  app_key:
+    file: ./secrets/app_key
+  cron_token:
+    file: ./secrets/cron_token
+  db_password:
+    file: ./secrets/db_password
+  tunnel_token:
+    file: ./secrets/tunnel_token
+  firefly_token:
+    file: ./secrets/firefly_token
+
+networks:
+  inside:
+    internal: true
+  edge: {}
+  egress: {}
+
+volumes:
+  db_data:
+  firefly_upload:
+  sync_data:
